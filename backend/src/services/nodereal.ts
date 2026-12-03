@@ -81,19 +81,26 @@ export async function detectActivity(
   const nonce = parseInt(nonceHex, 16);
   const head = parseInt(headHex, 16) - HEAD_LAG;
   const balanceWei = BigInt(balHex).toString();
-  const state: ActivityState = { nonce, balanceWei, lastBlock: head };
 
-  if (!prev) return { changed: true, state };
-  if (nonce !== prev.nonce || balanceWei !== prev.balanceWei) return { changed: true, state };
+  if (!prev) return { changed: true, state: { nonce, balanceWei, lastBlock: head } };
 
-  const from = Math.max(prev.lastBlock + 1, head - MAX_LOG_RANGE);
-  if (from > head) return { changed: false, state };
+  const nativeChanged = nonce !== prev.nonce || balanceWei !== prev.balanceWei;
+
+  // Incoming ERC-20 transfers move neither nonce nor native balance, so they can
+  // only be caught by scanning logs since the last checked block. If that gap is
+  // bigger than MAX_LOG_RANGE (e.g. after an outage), scan from the OLD watermark
+  // forward in a capped chunk and only advance lastBlock to what was actually
+  // scanned — never jump straight to `head`, or the unscanned middle of the gap
+  // is silently and permanently lost (this is what left wallets stuck for months).
+  const from = prev.lastBlock + 1;
+  if (from > head) return { changed: nativeChanged, state: { nonce, balanceWei, lastBlock: head } };
+  const scanTo = Math.min(head, from + MAX_LOG_RANGE - 1);
   const logs = await rpc<unknown[]>(chain, 'eth_getLogs', [{
     fromBlock: '0x' + from.toString(16),
-    toBlock: '0x' + head.toString(16),
+    toBlock: '0x' + scanTo.toString(16),
     topics: [TRANSFER_TOPIC, null, padTopic(address)],
   }]);
-  return { changed: logs.length > 0, state };
+  return { changed: nativeChanged || logs.length > 0, state: { nonce, balanceWei, lastBlock: scanTo } };
 }
 
 // ---- transfers ----
