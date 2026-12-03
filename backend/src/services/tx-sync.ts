@@ -9,8 +9,8 @@ import {
   getTokenTransactions,
   getTronTransactions,
   getTronTxFees,
-  getEthereumBlockscoutTxs,
-  getEthBlockscoutTxFees,
+  getEvmBlockscoutTxs,
+  getEvmBlockscoutTxFees,
 } from './explorer';
 import { getNativePrice, getTokenPrices } from './prices';
 import { getDexScreenerPrices } from './dexscreener';
@@ -206,8 +206,8 @@ export function startBackgroundSync(): void {
 export async function syncWalletTransactions(wallet: Wallet): Promise<boolean> {
   let ok = false;
   try {
-    if (wallet.chain === 'ethereum') {
-      ok = await syncEthereumTransactions(wallet);
+    if (wallet.chain === 'ethereum' || wallet.chain === 'arbitrum') {
+      ok = await syncEvmBlockscoutTransactions(wallet);
     } else if (isNodeRealEnabled() && isNodeRealChain(wallet.chain)) {
       ok = await syncNodeRealTransactions(wallet);
     } else if (isMoralisEnabled() && isMoralisChain(wallet.chain)) {
@@ -291,18 +291,19 @@ async function getMoralisPrices(chain: string, address: string): Promise<Record<
   return prices;
 }
 
-async function syncEthereumTransactions(wallet: Wallet): Promise<boolean> {
-  const txs = await getEthereumBlockscoutTxs(wallet.address);
+async function syncEvmBlockscoutTransactions(wallet: Wallet): Promise<boolean> {
+  const chain = wallet.chain;
+  const txs = await getEvmBlockscoutTxs(chain, wallet.address);
 
   // If Blockscout returned nothing, fall back to Moralis so we never regress.
   if (txs.length === 0) {
     return syncMoralisTransactions(wallet);
   }
 
-  const ethPrice = await getNativePrice('ethereum');
+  const nativePrice = await getNativePrice(NATIVE_COIN_IDS[chain]);
 
   for (const t of txs) {
-    if (t.tokenAddress === 'native') t.valueUsd = parseFloat(t.value) * ethPrice;
+    if (t.tokenAddress === 'native') t.valueUsd = parseFloat(t.value) * nativePrice;
   }
 
   // Fees for token sends: most come with the Blockscout address tx list already
@@ -313,11 +314,11 @@ async function syncEthereumTransactions(wallet: Wallet): Promise<boolean> {
     .filter(t => t.type === 'send' && t.tokenAddress !== 'native' && !t.feeNative && !knownFees.has(t.hash))
     .map(t => t.hash);
   const feeMap = missing.length > 0
-    ? await getEthBlockscoutTxFees(missing)
+    ? await getEvmBlockscoutTxFees(chain, missing)
     : new Map<string, number>();
   const stillMissing = missing.filter(h => !feeMap.has(h));
   if (stillMissing.length > 0) {
-    for (const [h, fee] of await getTransactionFees('ethereum', stillMissing)) {
+    for (const [h, fee] of await getTransactionFees(chain, stillMissing)) {
       if (fee > 0) feeMap.set(h, fee);
     }
   }
@@ -336,13 +337,13 @@ async function syncEthereumTransactions(wallet: Wallet): Promise<boolean> {
       type: t.type,
       valueUsd: t.valueUsd,
       feeNative,
-      feeUsd: feeNative * ethPrice,
+      feeUsd: feeNative * nativePrice,
     };
   });
 
-  console.log(`[blockscout:eth] Syncing ${records.length} txs for ${wallet.address.slice(0, 8)}...`);
+  console.log(`[blockscout:${chain}] Syncing ${records.length} txs for ${wallet.address.slice(0, 8)}...`);
   insertTransactions(wallet.id, records);
-  repairMissingFeeUsd(wallet.id, ethPrice);
+  repairMissingFeeUsd(wallet.id, nativePrice);
   return true;
 }
 

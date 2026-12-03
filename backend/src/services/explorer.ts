@@ -123,11 +123,27 @@ async function blockscoutTokenList(address: string): Promise<ExplorerTokenBalanc
   }
 }
 
-// ---- Ethereum full tx sync via Blockscout (reliable, keyless) ----
-// Blockscout is used as the primary Ethereum transaction source instead of the
-// flaky Moralis /erc20/transfers (which returns an inconsistent window). Real
+// ---- EVM tx sync via Blockscout (reliable, keyless) ----
+// Blockscout is used as the primary transaction source instead of the flaky
+// Moralis /erc20/transfers (which returns an inconsistent window). Real
 // tokens carry a market price (token.exchange_rate); address-poisoning fakes do
 // not — so we keep only priced tokens, which drops the look-alike "USDT" spam.
+
+const BLOCKSCOUT_HOSTS: Record<string, string> = {
+  ethereum: 'eth.blockscout.com',
+  arbitrum: 'arbitrum.blockscout.com',
+};
+
+/** arbitrum.blockscout.com sits behind Cloudflare; a browser-like request gets through. */
+function blockscoutFetch(host: string, url: string): Promise<Response> {
+  return fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+      Accept: 'application/json',
+      Referer: `https://${host}/`,
+    },
+  });
+}
 
 export interface EthBlockscoutTx {
   hash: string;
@@ -143,9 +159,11 @@ export interface EthBlockscoutTx {
   feeNative: number;     // ETH; set for native sends
 }
 
-export async function getEthereumBlockscoutTxs(address: string): Promise<EthBlockscoutTx[]> {
+export async function getEvmBlockscoutTxs(chain: string, address: string): Promise<EthBlockscoutTx[]> {
+  const host = BLOCKSCOUT_HOSTS[chain];
+  if (!host) return [];
   const addrL = address.toLowerCase();
-  const cacheKey = `blockscout:full:${addrL}`;
+  const cacheKey = `blockscout:full:${chain}:${addrL}`;
   const cached = cache.get<EthBlockscoutTx[]>(cacheKey);
   if (cached) return cached;
 
@@ -155,13 +173,13 @@ export async function getEthereumBlockscoutTxs(address: string): Promise<EthBloc
   let next: Record<string, string> | null = null;
   for (let page = 0; page < 5; page++) {
     const url = next
-      ? `https://eth.blockscout.com/api/v2/addresses/${address}/token-transfers?${new URLSearchParams(next)}`
-      : `https://eth.blockscout.com/api/v2/addresses/${address}/token-transfers?type=ERC-20`;
+      ? `https://${host}/api/v2/addresses/${address}/token-transfers?${new URLSearchParams(next)}`
+      : `https://${host}/api/v2/addresses/${address}/token-transfers?type=ERC-20`;
     let data: { items?: any[]; next_page_params?: Record<string, string> | null };
     try {
-      data = (await (await fetch(url)).json()) as any;
+      data = (await (await blockscoutFetch(host, url)).json()) as any;
     } catch (err) {
-      console.error('[blockscout] token-transfers failed:', err);
+      console.error(`[blockscout:${chain}] token-transfers failed:`, err);
       break;
     }
     for (const item of data.items || []) {
@@ -194,8 +212,8 @@ export async function getEthereumBlockscoutTxs(address: string): Promise<EthBloc
   // list too — no need for a per-hash Moralis lookup.
   const outgoingFees = new Map<string, number>();
   try {
-    const data = (await (await fetch(
-      `https://eth.blockscout.com/api/v2/addresses/${address}/transactions?filter=to%7Cfrom`
+    const data = (await (await blockscoutFetch(host,
+      `https://${host}/api/v2/addresses/${address}/transactions?filter=to%7Cfrom`
     )).json()) as { items?: any[] };
     for (const item of data.items || []) {
       const from = (item.from?.hash || '');
@@ -220,7 +238,7 @@ export async function getEthereumBlockscoutTxs(address: string): Promise<EthBloc
       });
     }
   } catch (err) {
-    console.error('[blockscout] native tx failed:', err);
+    console.error(`[blockscout:${chain}] native tx failed:`, err);
   }
 
   for (const t of out) {
@@ -288,6 +306,30 @@ export async function getEthBlockscoutTxFees(hashes: string[]): Promise<Map<stri
       batch.map(async (hash) => {
         try {
           const resp = await fetch(`https://eth.blockscout.com/api/v2/transactions/${hash}`);
+          if (!resp.ok) return [hash, 0] as const;
+          const data = (await resp.json()) as { fee?: { value?: string } };
+          return [hash, data.fee?.value ? parseFloat(data.fee.value) / 1e18 : 0] as const;
+        } catch {
+          return [hash, 0] as const;
+        }
+      })
+    );
+    for (const [hash, fee] of results) if (fee > 0) fees.set(hash, fee);
+  }
+  return fees;
+}
+
+/** Same as getEthBlockscoutTxFees but for any BLOCKSCOUT_HOSTS chain (keyless). */
+export async function getEvmBlockscoutTxFees(chain: string, hashes: string[]): Promise<Map<string, number>> {
+  const host = BLOCKSCOUT_HOSTS[chain];
+  const fees = new Map<string, number>();
+  if (!host) return fees;
+  for (let i = 0; i < hashes.length; i += 5) {
+    const batch = hashes.slice(i, i + 5);
+    const results = await Promise.all(
+      batch.map(async (hash) => {
+        try {
+          const resp = await blockscoutFetch(host, `https://${host}/api/v2/transactions/${hash}`);
           if (!resp.ok) return [hash, 0] as const;
           const data = (await resp.json()) as { fee?: { value?: string } };
           return [hash, data.fee?.value ? parseFloat(data.fee.value) / 1e18 : 0] as const;
